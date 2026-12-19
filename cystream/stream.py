@@ -720,6 +720,7 @@ def create_router(context):
 class CYStream(ServiceDaemon):
     """Control capture streaming served by the shared web host."""
 
+    DISPLAY_NAME = "CyStream"
     CONFIG_SECTION = "cystream"
     HOT_CONFIG_KEYS = ("fps", "height")
     BOOT_CONFIG_PATHS = ("obsfeed.delay_ms",)

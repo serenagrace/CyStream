@@ -40,7 +40,7 @@ def test_homepage_capture_snapshot_does_not_create_viewers(homepage, monkeypatch
     status = client.get("/api/homepage_status")
     assert status.json() == {
         "visible": True,
-        "label": "Watch CYStream",
+        "label": "Watch CyStream",
         "url": "/video_feed",
         "thumbnail": "/api/homepage_thumbnail",
     }

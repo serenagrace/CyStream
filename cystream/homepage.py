@@ -52,7 +52,7 @@ def register_homepage_api(app, ns, uns, ring, twitch_channel):
             live = False
         return {
             "visible": True,
-            "label": "Live on Twitch" if live else "Watch CYStream",
+            "label": "Live on Twitch" if live else "Watch CyStream",
             "url": f"https://www.twitch.tv/{channel}" if live else "/video_feed",
             "thumbnail": "/api/homepage_thumbnail",
         }
