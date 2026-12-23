@@ -65,7 +65,9 @@ def test_homepage_capture_snapshot_does_not_create_viewers(homepage, monkeypatch
     assert client.get("/video_feed").status_code == 200
 
 
-@pytest.mark.parametrize("condition", ["no-signal", "stale", "future", "stopped"])
+@pytest.mark.parametrize(
+    "condition", ["no-signal", "stale", "future", "stopped", "suspended", "resuming"]
+)
 def test_homepage_hides_and_refuses_snapshot_for_unavailable_capture(
     homepage, condition
 ):
@@ -83,6 +85,10 @@ def test_homepage_hides_and_refuses_snapshot_for_unavailable_capture(
         ring._last_time.value = time.time_ns() - 10_000_000_000
     elif condition == "future":
         ring._last_time.value = time.time_ns() + 10_000_000_000
+    elif condition == "suspended":
+        uns.capture_suspended = True
+    elif condition == "resuming":
+        uns.capture_resumed_ns = time.time_ns() + 1
     else:
         ns.run = False
     assert client.get("/api/homepage_status").json() == {"visible": False}

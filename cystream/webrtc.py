@@ -64,11 +64,33 @@ def count_readers(api_port):
     return sum(1 for item in items if item.get("state") == "read")
 
 
+class WebRTCPolicy:
+    PROCESS_TARGET = "webrtc"
+    PROCESS_REQUIRES = ("capture",)
+
+    def __init__(self, manager, name):
+        self.manager = manager
+        self.name = name
+
+    async def process_status(self):
+        result = await self.manager.request(self.name, "workload_status", timeout=5)
+        return {"running": result["running"]}
+
+    async def process_stop(self):
+        return await self.manager.request(self.name, "suspend_workload", timeout=15)
+
+    async def process_start(self):
+        return await self.manager.request(self.name, "resume_workload", timeout=15)
+
+
 class WebRTCDaemon(Daemon):
     """Encode the frame ring once with NVENC and let MediaMTX fan it out."""
 
     IPC_SERVICE = True
     WORKER_IPC = True
+    SUSPENDABLE_WORKER = True
+    WORKLOAD_NAME = "webrtc"
+    MANAGER_POLICY = WebRTCPolicy
     CONFIG_SECTION = "webrtc"
     BOOT_CONFIG_PATHS = ("cystream.delay_ms",)
 

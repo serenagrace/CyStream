@@ -234,6 +234,201 @@ def test_web_webrtc_routes_request_feed_over_ipc(tmp_path, monkeypatch):
     assert not hasattr(uns, "webrtc_requested")
 
 
+def test_capture_state_waits_for_a_new_frame_after_resume(tmp_path):
+    ring = SimpleNamespace(last_time_ns=100)
+    uns = SimpleNamespace(capture_suspended=True, webrtc_ready=True)
+    app = create_app(Drive(tmp_path), SimpleNamespace(run=True), uns, ring)
+    with TestClient(app) as client:
+        response = client.get("/api/capture_state")
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {"suspended": True, "ready": False}
+        assert client.get("/api/stream_endpoint").status_code == 503
+        assert client.post("/api/whep", content=b"offer").status_code == 503
+        uns.capture_resumed_ns = 200
+        uns.capture_suspended = False
+        assert client.get("/api/capture_state").json() == {
+            "suspended": False,
+            "ready": False,
+        }
+        assert client.get("/api/stream_endpoint").status_code == 503
+        assert client.get("/api/webrtc").json() == {"enabled": False}
+        ring.last_time_ns = 201
+        assert client.get("/api/capture_state").json() == {
+            "suspended": False,
+            "ready": True,
+        }
+
+
+def test_capture_offline_page_hides_stale_feed_and_recovers(tmp_path):
+    import aiohttp
+    import uvicorn
+
+    browser_path = next(
+        (
+            found
+            for name in ("chromium", "google-chrome", "chromium-browser")
+            if (found := shutil.which(name))
+        ),
+        None,
+    )
+    if browser_path is None:
+        pytest.skip("Chromium is required for the capture offline browser test")
+
+    async def run():
+        uns = SimpleNamespace(capture_suspended=True)
+        app = create_app(Drive(tmp_path), SimpleNamespace(run=True), uns, None)
+
+        @app.middleware("http")
+        async def fake_feed(request, call_next):
+            if request.url.path == "/api/stream_endpoint":
+                return Response(status_code=204)
+            return await call_next(request)
+
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        browser = None
+        try:
+            for _ in range(100):
+                if server.started:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("Synthetic stream server did not start")
+            browser = subprocess.Popen(
+                [
+                    browser_path,
+                    "--headless",
+                    "--disable-gpu",
+                    "--remote-debugging-port=0",
+                    f"--user-data-dir={tmp_path / 'offline-browser'}",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            port_file = tmp_path / "offline-browser" / "DevToolsActivePort"
+            for _ in range(200):
+                if port_file.exists():
+                    break
+                if browser.poll() is not None:
+                    raise AssertionError("Synthetic browser exited before startup")
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("Synthetic browser did not start")
+            debug_port = int(port_file.read_text().splitlines()[0])
+            async with aiohttp.ClientSession(trust_env=False) as session:
+                async with session.get(
+                    f"http://127.0.0.1:{debug_port}/json/list"
+                ) as response:
+                    pages = await response.json()
+                async with session.ws_connect(pages[0]["webSocketDebuggerUrl"]) as ws:
+                    sequence = 0
+
+                    async def command(method, **params):
+                        nonlocal sequence
+                        sequence += 1
+                        ident = sequence
+                        await ws.send_json(
+                            {"id": ident, "method": method, "params": params}
+                        )
+                        while True:
+                            reply = await ws.receive_json(timeout=10)
+                            if reply.get("id") == ident:
+                                assert "error" not in reply
+                                return reply.get("result", {})
+
+                    async def check(expression):
+                        result = await command(
+                            "Runtime.evaluate",
+                            expression=expression,
+                            returnByValue=True,
+                        )
+                        assert "exceptionDetails" not in result
+                        return result["result"].get("value")
+
+                    async def wait_for(expression):
+                        for _ in range(100):
+                            if await check(expression):
+                                return
+                            await asyncio.sleep(0.1)
+                        details = await check(
+                            "JSON.stringify({url:location.href, probes:window.probeCount, release:typeof window.releaseProbe, offline:document.querySelector('#capture-offline')?.textContent})"
+                        )
+                        raise AssertionError(
+                            f"Browser did not satisfy: {expression}; {details}"
+                        )
+
+                    await command(
+                        "Page.navigate",
+                        url=f"http://127.0.0.1:{port}/video_feed?transport=mjpeg",
+                    )
+                    await wait_for(
+                        "document.querySelector('#capture-offline')?.textContent === 'Capture paused' && document.querySelector('#feed').hidden"
+                    )
+                    uns.capture_suspended = False
+                    await wait_for(
+                        "document.querySelector('#capture-offline')?.hidden && !document.querySelector('#feed').hidden"
+                    )
+                    uns.capture_suspended = True
+                    await wait_for(
+                        "document.querySelector('#capture-offline')?.textContent === 'Capture paused' && document.querySelector('#feed').hidden && !document.querySelector('#feed').hasAttribute('src')"
+                    )
+                    await command("Page.enable")
+                    await command(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        source="""
+                            const originalFetch = window.fetch;
+                            window.probeCount = 0;
+                            window.fetch = function(url, options) {
+                                if (url !== "/api/webrtc") return originalFetch(url, options);
+                                window.probeCount++;
+                                return new Promise(resolve => {
+                                    window.releaseProbe = () => resolve(new Response('{"enabled":false}', {status: 200}));
+                                });
+                            };
+                        """,
+                    )
+                    uns.capture_suspended = False
+                    await command(
+                        "Page.navigate", url=f"http://127.0.0.1:{port}/video_feed"
+                    )
+                    await wait_for(
+                        "window.probeCount === 1 && typeof window.releaseProbe === 'function'"
+                    )
+                    uns.capture_suspended = True
+                    await wait_for(
+                        "document.querySelector('#capture-offline')?.textContent === 'Capture paused' && document.querySelector('#feed').hidden"
+                    )
+                    await check("window.releaseProbe(); true")
+                    await asyncio.sleep(0.2)
+                    assert await check(
+                        "document.querySelector('#feed').hidden && !document.querySelector('#feed').hasAttribute('src')"
+                    )
+                    uns.capture_suspended = False
+                    await wait_for("window.probeCount === 2")
+                    await check("window.releaseProbe(); true")
+                    await wait_for(
+                        "document.querySelector('#capture-offline')?.hidden && !document.querySelector('#feed').hidden"
+                    )
+        finally:
+            if browser:
+                browser.terminate()
+                try:
+                    await asyncio.to_thread(browser.wait, 10)
+                except subprocess.TimeoutExpired:
+                    browser.kill()
+                    await asyncio.to_thread(browser.wait, 10)
+            server.should_exit = True
+            await serving
+            sock.close()
+
+    asyncio.run(run())
+
+
 def test_stream_router_shares_host_with_optional_status_provider(tmp_path):
     async def run():
         with socket.socket() as sock:

@@ -4,7 +4,7 @@ MJPEG/WebRTC capture streaming for Cynthia. Requires CyCapture and CyAPI.
 
 ## Getting started
 
-Use Cynthia 2.1+ and Python 3.11. Install FFmpeg, merge into `plugins.toml`,
+Use Cynthia 2.3+ and Python 3.11. Install FFmpeg, merge into `plugins.toml`,
 and restart through Cynthia's non-root environment:
 
 ```toml

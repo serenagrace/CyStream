@@ -80,7 +80,7 @@ def test_media_commands_are_loaded_only_from_enabled_plugins():
             await tree.load_commands()
             assert all(
                 tree.get_command(name) is None
-                for name in ("obs", "webstream", "twitch", "set_hunt")
+                for name in ("obs", "webstream", "twitch", "hunt")
             )
             client.plugins.active = {
                 "cystream": Plugin(
@@ -98,9 +98,10 @@ def test_media_commands_are_loaded_only_from_enabled_plugins():
             assert not errors
             assert all(
                 tree.get_command(name) is not None
-                for name in ("obs", "webstream", "twitch", "set_hunt")
+                for name in ("obs", "webstream", "twitch", "hunt")
             )
-            assert tree.get_command("set_status") is not None
+            assert tree.get_command("hunt").get_command("set") is not None
+            assert tree.get_command("status").get_command("set") is not None
             assert "cv.shiny" in client.daemon_notice_handlers
         finally:
             await client.close()

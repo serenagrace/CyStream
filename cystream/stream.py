@@ -212,6 +212,12 @@ def create_app(
             return web_settings[key]
         return setting(uns, key)
 
+    def capture_blocked():
+        if getattr(uns, "capture_suspended", False):
+            return True
+        resumed = getattr(uns, "capture_resumed_ns", 0)
+        return bool(resumed and (ring is None or ring.last_time_ns < resumed))
+
     def encode_next(after_seq, last_ns):
         """Block for a newer frame within the fps budget and encode (or reuse) it."""
         claim = ring.wait_frame(after_seq, 0.25)
@@ -331,6 +337,8 @@ def create_app(
         pending = deque()  # (capture time, chunk) waiting out the video delay
         try:
             while ns.run:
+                if capture_blocked():
+                    break
                 async with wake["frame"]:
                     if latest["seq"] == last_seq:
                         wait = 1.0
@@ -346,11 +354,16 @@ def create_app(
                             )
                         except asyncio.TimeoutError:
                             pass
+                    if capture_blocked():
+                        break
                     if latest["seq"] != last_seq:
                         last_seq = latest["seq"]
-                        pending.append((latest["ns"], latest["chunk"]))
+                        if latest["ns"] >= getattr(uns, "capture_resumed_ns", 0):
+                            pending.append((latest["ns"], latest["chunk"]))
                 now = time.time_ns()
                 while pending and pending[0][0] + delay_ns <= now:
+                    if capture_blocked():
+                        return
                     stream_stats["sent"] += 1
                     yield pending.popleft()[1]
         finally:
@@ -453,7 +466,7 @@ def create_app(
             pos = audio_ring.live_position(AUDIO_START_LAG_MS)
             silence = bytes(AUDIO_BYTES_PER_SEC // 10)
             try:
-                while ns.run:
+                while ns.run and not capture_blocked():
                     data, pos, _, skipped = await loop.run_in_executor(
                         reader, audio_ring.read, pos, 0.1, AUDIO_MAX_LAG_MS
                     )
@@ -489,7 +502,7 @@ def create_app(
     @app.get("/api/audio_stream")
     async def audio_stream():
         """Stream live game audio as MP3 while a listener is connected."""
-        if audio_ring is None:
+        if audio_ring is None or capture_blocked():
             raise HTTPException(status_code=503, detail="No audio ring")
         return StreamingResponse(
             audio_generator(),
@@ -500,7 +513,7 @@ def create_app(
     @app.get("/api/webrtc")
     async def webrtc_info():
         """Report whether WebRTC is available and ask for its feed to be running."""
-        ready = bool(getattr(uns, "webrtc_ready", False))
+        ready = bool(getattr(uns, "webrtc_ready", False)) and not capture_blocked()
         if ready:
             ready = await request_webrtc_feed()
         return {"enabled": ready}
@@ -534,7 +547,7 @@ def create_app(
     @app.post("/api/whep")
     async def whep(request: Request):
         """Exchange a browser's WebRTC offer for MediaMTX's answer."""
-        if not getattr(uns, "webrtc_ready", False):
+        if capture_blocked() or not getattr(uns, "webrtc_ready", False):
             raise HTTPException(status_code=503, detail="WebRTC is unavailable")
         if not await request_webrtc_feed():
             raise HTTPException(status_code=503, detail="WebRTC is unavailable")
@@ -551,6 +564,15 @@ def create_app(
     async def sync_info():
         """Return the video path delay the page uses to line audio up with it."""
         return {"video_latency_ms": round(sync["video_latency_ms"] + video_delay_ms, 1)}
+
+    @app.get("/api/capture_state")
+    async def capture_state(response: Response):
+        """Report intentional capture suspension to stream viewers."""
+        suspended = getattr(uns, "capture_suspended", False)
+        if type(suspended) is not bool:
+            raise HTTPException(status_code=503, detail="Capture state is unavailable")
+        response.headers["Cache-Control"] = "no-store"
+        return {"suspended": suspended, "ready": not capture_blocked()}
 
     @app.get("/api/stream_stats")
     async def stream_info():
@@ -629,6 +651,8 @@ def create_app(
     @app.get("/api/stream_endpoint")
     async def video_feed():
         """Stream captured frames as a multipart MJPEG response."""
+        if capture_blocked():
+            raise HTTPException(status_code=503, detail="Capture is suspended")
         return StreamingResponse(
             frame_generator(),
             media_type="multipart/x-mixed-replace; boundary=frame",

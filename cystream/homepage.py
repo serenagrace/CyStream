@@ -26,7 +26,9 @@ def register_homepage_api(app, ns, uns, ring, twitch_channel):
             return bool(
                 ns.run
                 and ring is not None
+                and not getattr(uns, "capture_suspended", False)
                 and ring.seq > 0
+                and ring.last_time_ns >= getattr(uns, "capture_resumed_ns", 0)
                 and 0 <= age < CAPTURE_MAX_AGE_S
                 and not shows_no_signal(uns)
             )

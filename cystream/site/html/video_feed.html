@@ -114,6 +114,14 @@
             visibility: hidden;
         }
 
+        #capture-offline {
+            position: absolute;
+            inset: 0;
+            display: grid;
+            place-items: center;
+            color: #b7b7c2;
+        }
+
         .toggle {
             position: fixed;
             right: 12px;
@@ -347,8 +355,9 @@
             <div class="stream-card">
                 <div class="video-wrapper">
                     <!-- Video Stream Feed -->
-                    <img id="feed" width="640" height="480" alt="" aria-label="Live Video Feed">
+                    <img id="feed" width="640" height="480" alt="" aria-label="Live Video Feed" hidden>
                     <video id="rtc" width="640" height="480" autoplay playsinline muted hidden></video>
+                    <div id="capture-offline" role="status">Checking capture status…</div>
                 </div>
                 </div>
             <button class="toggle" id="ssim-toggle" type="button" title="Show SSIM scores" aria-label="Show SSIM scores" aria-pressed="false" hidden>&#129504;</button>
@@ -513,6 +522,9 @@
         // Reload the feed once the server comes back after being unreachable
         const feed = $("feed");
         let serverUp = true;
+        let captureSuspended = true;
+        let feedEpoch = 0;
+        let captureRequest = 0;
 
         function reloadFeed() {
             feed.src = "/api/stream_endpoint?t=" + Date.now();
@@ -595,14 +607,21 @@
 
         const forceMjpeg = new URLSearchParams(location.search).get("transport") === "mjpeg";
         async function startFeed() {
-            if (rtcStarting) return;
+            if (captureSuspended || rtcStarting) return;
             rtcStarting = true;
+            const epoch = feedEpoch;
             clearTimeout(rtcRetry);
             closeRtc();
             let state = "fail";
             try {
                 state = forceMjpeg ? "off" : await connectRtc();
             } catch (e) {}
+            if (captureSuspended || epoch !== feedEpoch) {
+                closeRtc();
+                rtcStarting = false;
+                if (!captureSuspended) startFeed();
+                return;
+            }
             if (state === "ok") {
                 rtcActive = true;
                 feed.removeAttribute("src");
@@ -613,10 +632,40 @@
             } else {
                 feed.hidden = false;
                 reloadFeed();
+                if (!muted) setMuted(false);
                 if (state === "fail") rtcRetry = setTimeout(startFeed, 10000);
                 if (state === "unreachable") rtcRetry = setTimeout(startFeed, 300000);
             }
             rtcStarting = false;
+        }
+
+        async function checkCaptureState() {
+            const request = ++captureRequest;
+            let suspended = true;
+            let label = "Capture status unavailable";
+            try {
+                const response = await fetch("/api/capture_state", { cache: "no-store" });
+                if (!response.ok) throw new Error("Capture status unavailable");
+                const state = await response.json();
+                if (typeof state.suspended !== "boolean" || typeof state.ready !== "boolean") throw new Error("Invalid capture status");
+                suspended = state.suspended || !state.ready;
+                label = state.suspended ? "Capture paused" : "Waiting for capture…";
+            } catch (e) {}
+            if (request !== captureRequest) return;
+            $("capture-offline").textContent = label;
+            if (captureSuspended === suspended && !suspended) return;
+            if (captureSuspended !== suspended) feedEpoch++;
+            captureSuspended = suspended;
+            $("capture-offline").hidden = !suspended;
+            if (suspended) {
+                clearTimeout(rtcRetry);
+                closeRtc();
+                feed.removeAttribute("src");
+                feed.hidden = true;
+                setMuted(muted);
+            } else {
+                startFeed();
+            }
         }
 
         // Restart WebRTC if the picture freezes
@@ -845,6 +894,13 @@
             btn.setAttribute("aria-label", label);
             btn.setAttribute("aria-pressed", String(!muted));
             volume.hidden = muted;
+            if (captureSuspended) {
+                audio.pause();
+                audio.removeAttribute("src");
+                audio.load();
+                rtc.muted = true;
+                return;
+            }
             if (rtcActive) {
                 audio.pause();
                 audio.removeAttribute("src");
@@ -940,7 +996,8 @@
         refresh();
         setInterval(refresh, 3000);
         setInterval(checkServer, 2000);
-        startFeed();
+        checkCaptureState();
+        setInterval(checkCaptureState, 2000);
         setInterval(tickStats, 1000);
         </script>
 
