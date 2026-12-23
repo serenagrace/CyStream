@@ -266,7 +266,7 @@ def test_capture_offline_page_hides_stale_feed_and_recovers(tmp_path):
     browser_path = next(
         (
             found
-            for name in ("chromium", "google-chrome", "chromium-browser")
+            for name in ("google-chrome", "chromium", "chromium-browser")
             if (found := shutil.which(name))
         ),
         None,
@@ -291,6 +291,8 @@ def test_capture_offline_page_hides_stale_feed_and_recovers(tmp_path):
         server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         serving = asyncio.create_task(server.serve(sockets=[sock]))
         browser = None
+        error_path = tmp_path / "browser-stderr.log"
+        browser_errors = error_path.open("w")
         try:
             for _ in range(100):
                 if server.started:
@@ -308,14 +310,17 @@ def test_capture_offline_page_hides_stale_feed_and_recovers(tmp_path):
                     "about:blank",
                 ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=browser_errors,
             )
             port_file = tmp_path / "offline-browser" / "DevToolsActivePort"
             for _ in range(200):
                 if port_file.exists():
                     break
                 if browser.poll() is not None:
-                    raise AssertionError("Synthetic browser exited before startup")
+                    raise AssertionError(
+                        f"Synthetic browser {browser_path} exited before startup: "
+                        f"{error_path.read_text(errors='replace')[-2000:]}"
+                    )
                 await asyncio.sleep(0.05)
             else:
                 raise AssertionError("Synthetic browser did not start")
@@ -422,6 +427,7 @@ def test_capture_offline_page_hides_stale_feed_and_recovers(tmp_path):
                 except subprocess.TimeoutExpired:
                     browser.kill()
                     await asyncio.to_thread(browser.wait, 10)
+            browser_errors.close()
             server.should_exit = True
             await serving
             sock.close()
